@@ -66,10 +66,14 @@ def test_parse_semantic_layer(tmp_path: Path):
     assert dims["purchased_at"].type == "time" and dims["status"].type == "categorical"
     measures = {m.name: (m.agg, m.expr) for m in orders.measures}
     assert measures == {"revenue": ("sum", "post_discount_revenue"), "order_count": ("count", "1"),
-                        "completed_revenue": ("sum", "CASE WHEN status = 'COMPLETED' THEN post_discount_revenue ELSE 0 END")}
+                        "completed_revenue": ("sum", "CASE WHEN status = 'COMPLETED' THEN post_discount_revenue ELSE 0 END"),
+                        "units": ("sum", "quantity")}  # ad hoc SUM(quantity) labelled Units on Orders by status
     metrics = {m.name: m for m in b.metrics}
     assert metrics["revenue"].label == "Revenue" and metrics["revenue"].description == "Post-discount revenue, all statuses."
     assert metrics["revenue"].source_ref == "superset:dataset/1#revenue" and not metrics["revenue"].todo
+    units = metrics["units"]
+    assert units.label == "Units" and units.source_ref == "superset:chart/4#units" and not units.todo
+    assert units.description == "Ad hoc metric on Orders by status."
     aov = metrics["average_order_value"]  # ratio of two metrics that already exist: no helper metrics
     assert (aov.type, aov.numerator, aov.denominator, aov.todo) == ("ratio", "revenue", "order_count", "")
     rate = metrics["discount_rate"]
@@ -80,6 +84,80 @@ def test_parse_semantic_layer(tmp_path: Path):
     (q,) = [q for q in b.queries if q.source_ref == "superset:dataset/2"]
     assert q.name == "shipped_orders" and q.sql.startswith("SELECT o.id") and "materialize as a SQL model" in q.todo
     assert any(w.item == "orders" and "no primary key" in w.message for w in b.warnings)
+
+
+def test_chart_adhoc_metrics_become_semantic_metrics(tmp_path: Path):
+    repo = repo_with_fixtures(tmp_path)
+
+    def on_monthly(doc):
+        doc["params"]["metrics"] += [
+            # same SQL as the saved `revenue` metric: kept once
+            {"expressionType": "SIMPLE", "aggregate": "SUM", "column": {"column_name": "post_discount_revenue"},
+             "label": "SUM(post_discount_revenue)", "hasCustomLabel": False},
+            {"expressionType": "SIMPLE", "aggregate": "SUM", "column": {"column_name": "quantity"},
+             "label": "Units", "hasCustomLabel": True},
+            {"expressionType": "SIMPLE", "aggregate": "COUNT_DISTINCT", "column": {"column_name": "account_id"},
+             "label": "COUNT_DISTINCT(account_id)", "hasCustomLabel": False},
+            {"expressionType": "SQL", "sqlExpression": "SUM(post_discount_revenue) - SUM(pre_discount_revenue)",
+             "label": "Net revenue", "hasCustomLabel": True},
+            {"expressionType": "SQL", "sqlExpression": "SUM(quantity) / COUNT(*)", "label": "Units per order",
+             "hasCustomLabel": True},
+            {"expressionType": "SQL", "sqlExpression": "SUM({{ current_username() }})", "label": "Who",
+             "hasCustomLabel": True},
+            # older exports omit hasCustomLabel; "Boys" is not the aggregate text, so it names the metric
+            {"expressionType": "SIMPLE", "aggregate": "SUM", "column": {"column_name": "account_id"},
+             "label": "Boys"},
+        ]
+        doc["params"]["metrics_b"] = [{
+            "expressionType": "SIMPLE", "aggregate": "AVG", "column": {"column_name": "quantity"},
+            "label": "AVG(quantity)", "hasCustomLabel": False,
+        }]
+
+    def on_pie(doc):
+        # same SUM(quantity) as Monthly revenue, with a misleading non-custom label
+        doc["params"]["metric"] = {
+            "expressionType": "SIMPLE", "aggregate": "SUM", "column": {"column_name": "quantity"},
+            "label": "SUM(Sales)", "hasCustomLabel": False,
+        }
+        doc["params"]["metrics"] = [{
+            "expressionType": "SIMPLE", "aggregate": "SUM", "column": {"column_name": "discount_percentage"},
+            "label": "SUM(Sales)", "hasCustomLabel": False,
+        }]
+
+    edit_yaml(repo, "export/charts/Monthly_revenue_*.yaml", on_monthly)
+    edit_yaml(repo, "export/charts/Orders_by_size_*.yaml", on_pie)
+    b = SupersetSource().parse(RawStore(repo, "superset"))
+    metrics = {m.name: m for m in b.metrics}
+    assert "sum_post_discount_revenue" not in metrics  # the chart repeats the saved revenue metric
+    units = metrics["units"]
+    assert units.label == "Units" and units.measure == "units" and not units.todo
+    assert units.source_ref == "superset:chart/2#units"
+    assert "3 charts, including Monthly revenue" in units.description
+    orders = next(m for m in b.semantic_models if m.name == "orders")
+    measures = {m.name: (m.agg, m.expr) for m in orders.measures}
+    assert measures["units"] == ("sum", "quantity")
+    assert measures["avg_quantity"] == ("average", "quantity")
+    assert measures["count_distinct_account_id"] == ("count_distinct", "account_id")
+    assert measures["boys"] == ("sum", "account_id") and metrics["boys"].label == "Boys"
+    assert metrics["avg_quantity"].source_ref == "superset:chart/2#avg_quantity"
+    # hasCustomLabel false: the label SUM(Sales) does not rename SUM(discount_percentage)
+    assert metrics["sum_discount_percentage"].label == "SUM(discount_percentage)"
+    assert metrics["sum_discount_percentage"].source_ref == "superset:chart/5#sum_discount_percentage"
+    net = metrics["net_revenue"]
+    assert net.todo.startswith("Superset metric not a single aggregate or a ratio of two")
+    assert net.source_expression == "SUM(post_discount_revenue) - SUM(pre_discount_revenue)"
+    assert net.source_ref == "superset:chart/2#net_revenue" and net.semantic_model == "orders"
+    assert "warehouse may divide as integers" in metrics["units_per_order"].todo
+    assert "Jinja" in metrics["who"].todo and metrics["who"].source_expression == "SUM({{ current_username() }})"
+    build.apply(b, repo)
+    text = (repo / "semantic/orders.ossie.yaml").read_text()
+    ossie = yaml.safe_load(text)
+    written = {m["name"]: m["expression"]["dialects"][0]["expression"] for m in ossie["datasets"][0]["metrics"]}
+    assert written["units"] == "SUM(quantity)"
+    assert written["avg_quantity"] == "AVG(quantity)"
+    assert written["count_distinct_account_id"] == "COUNT(DISTINCT account_id)"
+    assert "revenue" in written and "sum_post_discount_revenue" not in written
+    assert "TODO(unshackle): metric net_revenue" in text
 
 
 def test_ratio_helpers_and_integer_division(tmp_path: Path):
@@ -238,7 +316,8 @@ def test_build_outputs(tmp_path: Path):
     metrics = {m["name"]: m["expression"]["dialects"][0]["expression"] for m in ossie["datasets"][0]["metrics"]}
     assert metrics == {"revenue": "SUM(post_discount_revenue)", "order_count": "COUNT(1)",
                        "completed_revenue": "SUM(completed_revenue_value)",
-                       "average_order_value": "1.0 * SUM(post_discount_revenue) / nullif(COUNT(1), 0)"}
+                       "average_order_value": "1.0 * SUM(post_discount_revenue) / nullif(COUNT(1), 0)",
+                       "units": "SUM(quantity)"}
     assert "TODO(unshackle): metric discount_rate" in text
     nb = notebook_source(repo / "notebooks/sales-overview.ipynb")
     assert "status = None" in nb and "params={'status': status}" in nb and nb.count("TODO(unshackle)") == 3  # the pie: two reasons, one line each, and its empty SQL

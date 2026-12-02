@@ -37,7 +37,7 @@ Inventories, extracts and builds in one go. It only reads: Superset compiles eac
 | In Superset | In your repo |
 | --- | --- |
 | Physical datasets | Tables in `catalog/`, semantic models in `semantic/` |
-| Metrics and calculated columns | Ossie measures, metrics and dimensions in `semantic/` |
+| Dataset metrics, chart metrics (`metric`, `metrics`, `metrics_b`) and calculated columns | Ossie measures, metrics and dimensions in `semantic/` |
 | Virtual datasets (SQL) | `queries/` plus a semantic model, with a TODO to materialize |
 | Dashboards | Notebooks in `notebooks/`, select filters as parameters |
 | Charts on no dashboard, SQL Lab saved queries | `queries/` |

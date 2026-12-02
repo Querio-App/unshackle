@@ -183,6 +183,110 @@ def ratio_parts(expr: str) -> tuple[str, str] | None:
     return None
 
 
+def _sql_ident(name: str) -> str:
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _form_data(ch: dict[str, Any]) -> dict[str, Any]:
+    fd = ch.get("params") or {}
+    if isinstance(fd, str):
+        fd = json.loads(fd or "{}")
+    return fd if isinstance(fd, dict) else {}
+
+
+def _adhoc_expression(item: dict[str, Any]) -> str:
+    """SQL for one chart-form metric. Empty when the item is a saved metric name or incomplete."""
+    kind = str(item.get("expressionType") or "").upper()
+    if kind == "SQL" or (not kind and item.get("sqlExpression")):
+        return str(item.get("sqlExpression") or "").strip()
+    if kind != "SIMPLE" and not item.get("aggregate"):
+        return ""
+    column = item.get("column")
+    name = ""
+    if isinstance(column, dict):
+        name = str(column.get("column_name") or "").strip()
+    elif isinstance(column, str):
+        name = column.strip()
+    fn = str(item.get("aggregate") or "").strip().upper()
+    if fn == "COUNT_DISTINCT":
+        return f"COUNT(DISTINCT {_sql_ident(name)})" if name else ""
+    if fn == "COUNT" and name in ("", "*"):
+        return "COUNT(*)"
+    if not fn or not name:
+        return ""
+    return f"{fn}({_sql_ident(name)})"
+
+
+def _label_is_custom(item: dict[str, Any], expr: str) -> bool:
+    """A name the chart gave this metric, rather than Superset's aggregate label.
+
+    `hasCustomLabel: false` wins, so a stale label such as ``SUM(Sales)`` on ``quantity_ordered``
+    does not rename the metric. Exports that omit the flag (the example dashboards) treat a label
+    that is not the aggregate, and not a parenthesized verbose name, as the name people use.
+    """
+    label = str(item.get("label") or "").strip()
+    flag = item.get("hasCustomLabel")
+    if flag is True:
+        return bool(label)
+    if flag is False or not label or _norm(label) == _norm(expr):
+        return False
+    return not (label.startswith("(") and label.endswith(")"))
+
+
+def _chart_metric_base(expr: str, label: str, custom: bool) -> str:
+    if custom and label:
+        return snake(label)[:60].strip("_") or "metric"
+    found = simple_aggregate(expr)
+    if found:
+        fn, inner = found
+        if (fn, inner) == ("count", "1"):
+            return "count"
+        fn = {"average": "avg"}.get(fn, fn)
+        return snake(f"{fn}_{inner}")[:60].strip("_") or "metric"
+    return snake(label or expr)[:60].strip("_") or "chart_metric"
+
+
+def _define_chart_metric(t: NTable, types: dict[str, str], simple: dict[str, str], pending: list[tuple[str, dict[str, Any], str]],
+                         overrides: dict[tuple[str, str], str], *, key: str, expr: str, label: str, description: str,
+                         chart_ref: str) -> None:
+    """One chart expression, using the same rules as a saved dataset metric."""
+    overrides[(t.name, key)] = chart_ref
+    spec = {"metric_name": key, "verbose_name": label, "expression": expr, "description": description}
+
+    def hold(why: str) -> None:
+        pending.append((t.name, spec, why))
+
+    if JINJA.search(expr):
+        hold("uses Jinja templating, which runs per query in Superset")
+        return
+    agg = simple_aggregate(expr)
+    if agg:
+        t.metrics[key] = NField(key, agg[1], agg[0], label, description)
+        simple[_norm(expr)] = key
+        return
+    parts = ratio_parts(expr)
+    if not parts:
+        hold("not a single aggregate or a ratio of two")
+        return
+    if not FLOAT_CAST.search(expr) and all(_integer(p, types) for p in parts):
+        hold("both sides are integers, so the warehouse may divide as integers (Postgres, SQL "
+             "Server and others truncate); the migrated ratio divides as decimals")
+        return
+    refs = []
+    for side, part in zip(("numerator", "denominator"), parts):
+        hkey = simple.get(_norm(part))
+        if not hkey:
+            hkey = _unique(f"{key}_{side}", set(t.metrics))
+            part_agg, inner = simple_aggregate(part)  # type: ignore[misc]
+            t.metrics[hkey] = NField(hkey, inner, part_agg, f"{label or key} ({side})", f"{side.title()} of {key}: {part}")
+            simple[_norm(part)] = hkey
+            overrides[(t.name, hkey)] = chart_ref
+        refs.append(hkey)
+    t.metrics[key] = NField(key, f"${{{refs[0]}}} / ${{{refs[1]}}}", "post", label, description, source=expr)
+
+
 # ------------------------------------------------------------ source
 
 
@@ -432,6 +536,8 @@ class SupersetSource(Source):
         names: dict[str, str] = {}
         used: set[str] = set()
         pending: list[tuple[str, dict[str, Any], str]] = []  # (model, metric, why)
+        by_model: dict[str, tuple[NTable, dict[str, str], dict[str, str]]] = {}
+        defined: dict[str, set[str]] = {}  # model -> normalized expressions already saved on the dataset
         for uuid, ds in sorted(self.datasets.items(), key=lambda i: (i[1].get("table_name") or "", i[0])):
             name = _unique(snake(ds["table_name"]), used)
             names[uuid] = name
@@ -480,7 +586,10 @@ class SupersetSource(Source):
                     refs.append(key)
                 t.metrics[m["metric_name"]] = NField(m["metric_name"], f"${{{refs[0]}}} / ${{{refs[1]}}}", "post",
                                                      m.get("verbose_name") or "", m.get("description") or "", source=expr)
+            defined[name] = {_norm(m.get("expression") or "") for m in metrics if (m.get("expression") or "").strip()}
+            by_model[name] = (t, types, simple)
             tables.append(t)
+        overrides = self._chart_metrics(names, by_model, defined, pending)
         build_semantic(b, tables, "sql")
         virtual = {t.source_ref for t, ds in zip(tables, (self.datasets[u] for u in names)) if (ds.get("sql") or "").strip()}
         b.tables = [t for t in b.tables if t.source_ref not in virtual]  # a virtual dataset has no table until it's materialized
@@ -492,6 +601,11 @@ class SupersetSource(Source):
                                     semantic_model=model, source_expression=m.get("expression") or "", source_language="sql",
                                     source_ref=f"{self._ref('dataset', next(u for u, n in names.items() if n == model))}#{m['metric_name']}",
                                     todo=f"Superset metric {why}; rebuild it as measures plus a ratio/derived metric (skills/translate-metrics)"))
+        for metric in b.metrics:
+            local = metric.source_ref.rsplit("#", 1)[-1] if "#" in (metric.source_ref or "") else ""
+            ref = overrides.get((metric.semantic_model, local))
+            if ref:
+                metric.source_ref = f"{ref}#{local}"
         for sm in b.semantic_models:
             ds = self.datasets[next(u for u, n in names.items() if n == sm.name)]
             for d in sm.dimensions:
@@ -501,6 +615,54 @@ class SupersetSource(Source):
                 sm.todo = "virtual dataset SQL uses Jinja templating; render it for the migrated model (see queries/)"
         return names
 
+    def _chart_metrics(self, names: dict[str, str], by_model: dict[str, tuple[NTable, dict[str, str], dict[str, str]]],
+                       defined: dict[str, set[str]], pending: list[tuple[str, dict[str, Any], str]]) -> dict[tuple[str, str], str]:
+        """Ad hoc `metric` / `metrics` / `metrics_b` values become measures and metrics on the chart's dataset.
+
+        The same SQL as a saved metric, or as another chart, is kept once. Returns (model, metric key) -> chart ref
+        so those metrics point at the chart instead of the dataset.
+        """
+        found: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        order: list[tuple[str, str]] = []
+        for uuid, ch in sorted(self.charts.items(), key=lambda i: ((i[1].get("slice_name") or ""), i[0])):
+            model = names.get(ch.get("dataset_uuid") or "")
+            if not model or model not in by_model:
+                continue
+            fd = _form_data(ch)
+            for field in ("metric", "metrics", "metrics_b"):
+                for item in _list(fd.get(field)):
+                    if not isinstance(item, dict):
+                        continue
+                    expr = _adhoc_expression(item)
+                    if not expr:
+                        continue
+                    slot = (model, _norm(expr))
+                    if slot not in found:
+                        found[slot] = []
+                        order.append(slot)
+                    found[slot].append({
+                        "uuid": uuid, "chart": ch.get("slice_name") or uuid, "expr": expr,
+                        "label": str(item.get("label") or "").strip(), "custom": _label_is_custom(item, expr),
+                    })
+        overrides: dict[tuple[str, str], str] = {}
+        for model, norm in order:
+            t, types, simple = by_model[model]
+            if norm in defined.get(model, ()) or norm in simple:
+                continue
+            items = found[(model, norm)]
+            rep = next((x for x in items if x["custom"] and x["label"]), items[0])
+            n = len(items)
+            description = (f"Ad hoc metric on {rep['chart']}." if n == 1
+                           else f"Ad hoc metric on {n} charts, including {rep['chart']}.")
+            label = rep["label"] if rep["custom"] and rep["label"] else rep["expr"]
+            used = set(t.metrics)
+            used.update(m["metric_name"] for mdl, m, _why in pending if mdl == model)
+            key = _unique(_chart_metric_base(rep["expr"], rep["label"], bool(rep["custom"] and rep["label"])), used)
+            _define_chart_metric(t, types, simple, pending, overrides, key=key, expr=rep["expr"], label=label,
+                                 description=description, chart_ref=self._ref("chart", rep["uuid"]))
+            defined.setdefault(model, set()).add(norm)
+        return overrides
+
     # ------------------------------------------------------------ charts -> tiles
 
     def _sql(self, rel: str) -> str:
@@ -508,9 +670,7 @@ class SupersetSource(Source):
 
     def _tile(self, ch: dict[str, Any], tid: str, sql: str, todos: list[str]) -> Tile:
         viz = str(ch.get("viz_type") or "")
-        fd = ch.get("params") or {}
-        if isinstance(fd, str):
-            fd = json.loads(fd or "{}")
+        fd = _form_data(ch)
         ds = self.datasets.get(ch.get("dataset_uuid") or "", {})
         cols = {c["column_name"]: c for c in ds.get("columns") or []}
         mets = {m["metric_name"]: m for m in ds.get("metrics") or []}
