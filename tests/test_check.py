@@ -231,6 +231,17 @@ not a line
                                    "EMPTY": "", "QUOTED": "two\nlines"}
 
 
+@pytest.mark.parametrize("secret", [
+    "plain", "a # b", "it's", 'a"b\'c', 'x\\"y\'z', "pw\\", "line1\nline2", "line1\nline2'", "a\rb", "a\r\nb\"c",
+])
+def test_env_file_write_round_trips_awkward_values(tmp_path: Path, secret: str):
+    path = tmp_path / ".env"
+    path.write_text("KEEP=me\nSECRET=old\n")
+    envfile.write(path, {"SECRET": secret, "OTHER": "x"})
+    assert envfile.parse(path.read_text()) == {"KEEP": "me", "SECRET": secret, "OTHER": "x"}
+    assert len(path.read_text().splitlines()) == 3
+
+
 def test_env_file_is_read_from_the_repo_root_and_real_variables_win(tmp_path: Path, monkeypatch):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".env").write_text("UNSHACKLE_TEST_A=from-file\nUNSHACKLE_TEST_B=from-file\n")
