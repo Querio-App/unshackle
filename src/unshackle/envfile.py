@@ -11,6 +11,16 @@ import re
 from pathlib import Path
 
 _LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
+_DOUBLE = re.compile(r'^"((?:[^"\\]|\\.)*)"')
+_ESCAPE = re.compile(r'\\([\\"nr])')
+_UNESCAPED = {"\\": "\\", '"': '"', "n": "\n", "r": "\r"}
+
+
+def _quote(value: str) -> str:
+    if not ("'" in value or "\n" in value or "\r" in value):
+        return f"'{value}'"
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    return f'"{escaped}"'
 
 
 def find(start: Path) -> Path | None:
@@ -30,10 +40,10 @@ def parse(text: str) -> dict[str, str]:
         if not m:
             continue
         name, value = m.groups()
-        if value[:1] in ("'", '"') and value[1:].find(value[0]) >= 0:
-            quote, value = value[0], value[1:value.index(value[0], 1)]
-            if quote == '"':
-                value = value.replace("\\n", "\n")
+        if (d := _DOUBLE.match(value)) is not None:
+            value = _ESCAPE.sub(lambda e: _UNESCAPED[e.group(1)], d.group(1))
+        elif value[:1] == "'" and value[1:].find("'") >= 0:
+            value = value[1:value.index("'", 1)]
         else:
             value = re.sub(r"\s+#.*$", "", value)
         out[name] = value
@@ -54,6 +64,6 @@ def write(path: Path, values: dict[str, str]) -> None:
     """Set values in a .env file, replacing lines for the same names and keeping everything else."""
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     lines = [ln for ln in lines if not ((m := _LINE.match(ln)) and m.group(1) in values)]
-    lines += [f"{name}='{value}'" if "'" not in value else f'{name}="{value}"' for name, value in values.items()]
+    lines += [f"{name}={_quote(value)}" for name, value in values.items()]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.chmod(0o600)
